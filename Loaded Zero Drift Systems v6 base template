@@ -1,0 +1,176 @@
+//@version=6
+// ============================================================================
+// Zero Drift Systems — Rules-Based Trading Tools
+// Target Context : BTC-USD (Daily) | Mode: STRATEGY
+// Active Rules   : Hull(21), EMA(9/21), ADX(14)>20 [ON], Trail=1.20x ATR, HTF EMA50 [ON]
+// Educational tools only. Past performance does not guarantee future results.
+// ============================================================================
+strategy("Zero Drift Systems — Adaptive Core (BTC-USD Daily)", "ZDS Core", overlay = true,
+     initial_capital = 10000,
+     default_qty_type = strategy.percent_of_equity, default_qty_value = 10,
+     commission_type = strategy.commission.percent, commission_value = 0.10,
+     slippage = 2, pyramiding = 0, margin_long = 100, margin_short = 100,
+     calc_on_every_tick = false, process_orders_on_close = false)
+
+// Constants
+const string GRP_TREND  = "Trend & Bias"
+const string GRP_FILTER = "Regime & HTF Filters"
+const string GRP_RISK    = "Dynamic ATR Trail & Risk"
+const string GRP_WEBHOOK = "Webhook Alerts"
+
+// Enums
+enum TradeDir
+    longOnly  = "Long only"
+    shortOnly = "Short only"
+    both      = "Both"
+
+// Inputs
+int      hullLenInput    = input.int(21, "Hull MA length", minval = 2, group = GRP_TREND,
+     tooltip = "Zero-lag Hull moving average slope defines entry momentum.")
+int      emaFastInput    = input.int(9, "Fast EMA length", minval = 2, group = GRP_TREND)
+int      emaSlowInput    = input.int(21, "Slow EMA length", minval = 5, group = GRP_TREND)
+TradeDir dirInput        = input.enum(TradeDir.longOnly, "Direction bias", group = GRP_TREND)
+
+bool     useAdxInput     = input.bool(true, "Enable ADX trend filter", group = GRP_FILTER)
+int      adxLenInput     = input.int(14, "ADX length", minval = 2, group = GRP_FILTER)
+float    adxMinInput     = input.float(20.0, "Minimum ADX threshold", minval = 5.0, step = 1.0, group = GRP_FILTER)
+bool     useHtfInput     = input.bool(true, "Enable non-repainting HTF EMA filter", group = GRP_FILTER)
+bool     useQuantumInput = input.bool(false, "Enable Quantum Entropy & Z-Score Guard", group = GRP_FILTER)
+string   htfTfInput      = input.timeframe("D", "Higher timeframe", group = GRP_FILTER)
+int      htfEmaLenInput  = input.int(50, "HTF EMA length", minval = 5, group = GRP_FILTER)
+
+int      atrLenInput     = input.int(14, "ATR length", minval = 2, group = GRP_RISK)
+float    atrTrailInput   = input.float(1.20, "Dynamic ATR trail multiplier", minval = 0.2, step = 0.1, group = GRP_RISK,
+     tooltip = "Trailing stop distance = ATR x multiplier.")
+bool     useVolRiskInput = input.bool(true, "Volatility-scaled position sizing", group = GRP_RISK)
+float    riskPctInput    = input.float(1.00, "Risk per trade (% equity)", minval = 0.1, maxval = 10.0, step = 0.1, group = GRP_RISK)
+string   webhookSecInput = input.string("CHANGE_ME_SECRET", "Webhook secret", group = GRP_WEBHOOK)
+string   strategyIdInput = input.string("HullADX-LO-3-HTF", "Strategy ID",    group = GRP_WEBHOOK)
+
+// Functions
+//@function Volatility-scaled position sizing risking riskPct% of current equity at stopDist.
+volScaledQty(float riskPct, float stopDist, float priceRef, bool useVolScale) =>
+    float riskCash = strategy.equity * riskPct / 100.0
+    float rawUnits = stopDist > 0.0 ? riskCash / (stopDist * syminfo.pointvalue) : na
+    float maxUnits = priceRef > 0.0 ? strategy.equity / (priceRef * syminfo.pointvalue) : na
+    useVolScale and not na(rawUnits) and not na(maxUnits) ? math.min(rawUnits, maxUnits) : maxUnits * 0.10
+
+// Calculations (global scope every bar — non-repainting)
+float hullVal      = ta.hma(close, hullLenInput)
+float hullSlope    = hullVal - nz(hullVal[1], hullVal)
+float emaFast      = ta.ema(close, emaFastInput)
+float emaSlow      = ta.ema(close, emaSlowInput)
+float atrVal       = ta.atr(atrLenInput)
+float trailDist    = atrVal * atrTrailInput
+[_, _, adxVal]     = ta.dmi(adxLenInput, adxLenInput)
+
+// Confirmed prior HTF close [1] with lookahead_off prevents HTF repainting
+// Official non-repainting HTF pattern (Pine v6 docs): [1] offset + barmerge.lookahead_on
+float htfEma       = request.security(syminfo.tickerid, htfTfInput, ta.ema(close, htfEmaLenInput)[1], barmerge.gaps_off, barmerge.lookahead_on)
+
+bool  adxOk        = not useAdxInput or nz(adxVal, 0.0) > adxMinInput
+bool  htfBullOk    = not useHtfInput or close > nz(htfEma, close)
+bool  htfBearOk    = not useHtfInput or close < nz(htfEma, close)
+// Quantum-inspired momentum z-score & volatility coherence gate
+float logRet       = math.log(close / nz(close[1], close))
+float retStd       = ta.stdev(logRet, 20)
+float qMomZ        = retStd > 0.0 ? (ta.sma(logRet, 20) / (retStd / math.sqrt(20.0))) : 0.0
+bool  quantumLong  = not useQuantumInput or qMomZ > -0.25
+bool  quantumShort = not useQuantumInput or qMomZ < 0.25
+bool  allowLong    = dirInput != TradeDir.shortOnly
+bool  allowShort   = dirInput != TradeDir.longOnly
+
+float tradeQty     = volScaledQty(riskPctInput, trailDist, close, useVolRiskInput)
+bool  dataReady    = not na(hullVal) and not na(emaSlow) and not na(atrVal) and not na(tradeQty) and tradeQty > 0
+
+bool  longBias     = emaFast > emaSlow and hullSlope > 0.0
+bool  shortBias    = emaFast < emaSlow and hullSlope < 0.0
+
+bool  longEntry    = barstate.isconfirmed and dataReady and allowLong  and longBias  and adxOk and htfBullOk and quantumLong and strategy.position_size <= 0
+bool  shortEntry   = barstate.isconfirmed and dataReady and allowShort and shortBias and adxOk and htfBearOk and quantumShort and strategy.position_size >= 0
+bool  longExit     = barstate.isconfirmed and (emaFast < emaSlow or hullSlope < 0.0)
+bool  shortExit    = barstate.isconfirmed and (emaFast > emaSlow or hullSlope > 0.0)
+
+var float activeTrail = na
+
+// Strategy Orders
+if longEntry
+    activeTrail := close - trailDist
+    strategy.entry("Long", strategy.long, qty = tradeQty)
+
+if shortEntry
+    activeTrail := close + trailDist
+    strategy.entry("Short", strategy.short, qty = tradeQty)
+
+// Dynamic ATR Trailing Stop (monotonically ratchets in trade direction)
+if strategy.position_size > 0
+    float longCandidate = high - trailDist
+    activeTrail := na(activeTrail) ? close - trailDist : math.max(activeTrail, longCandidate)
+    strategy.exit("Long Trail", "Long", stop = activeTrail)
+
+if strategy.position_size < 0
+    float shortCandidate = low + trailDist
+    activeTrail := na(activeTrail) ? close + trailDist : math.min(activeTrail, shortCandidate)
+    strategy.exit("Short Trail", "Short", stop = activeTrail)
+
+if strategy.position_size > 0 and longExit
+    strategy.close("Long", comment = "Bias Exit")
+
+if strategy.position_size < 0 and shortExit
+    strategy.close("Short", comment = "Bias Exit")
+
+if strategy.position_size == 0 and not longEntry and not shortEntry
+    activeTrail := na
+
+// Visuals
+plot(hullVal,     "Hull MA",     color.new(#00d4ff, 0), 2)
+plot(emaFast,     "Fast EMA",    color.new(#00e676, 20), 1)
+plot(emaSlow,     "Slow EMA",    color.new(#ff6b00, 15), 1)
+plot(useHtfInput ? htfEma : na, "HTF EMA", color.new(color.white, 55), 2, plot.style_stepline)
+plot(activeTrail, "ATR Trail",   color.new(#ff6b00, 0), 2, plot.style_linebr)
+plot(adxVal,      "ADX",         display = display.none)
+plot(atrVal,      "ATR",         display = display.none)
+plotshape(longEntry,  "Long Entry",  shape.triangleup,   location.belowbar, #00d4ff, size = size.small, text = "L")
+plotshape(shortEntry, "Short Entry", shape.triangledown, location.abovebar, #ff6b00, size = size.small, text = "S")
+
+// Live Performance HUD Table (Profit Factor, Win Rate %, Net P&L, Max DD)
+var table hudTable = table.new(position.top_right, 2, 5, bgcolor = color.new(#0a0c10, 12), border_color = color.new(#00d4ff, 45), border_width = 1)
+if barstate.islast
+    float pfVal  = strategy.grossloss != 0.0 ? strategy.grossprofit / math.abs(strategy.grossloss) : na
+    float winPct = strategy.closedtrades > 0 ? (strategy.wintrades / strategy.closedtrades) * 100.0 : na
+    table.cell(hudTable, 0, 0, "ZERO DRIFT HUD", text_color = #00d4ff, text_size = size.small)
+    table.cell(hudTable, 1, 0, syminfo.ticker,   text_color = #ff6b00, text_size = size.small)
+    table.cell(hudTable, 0, 1, "Profit Factor",  text_color = color.silver, text_size = size.small)
+    table.cell(hudTable, 1, 1, na(pfVal) ? "n/a" : str.tostring(pfVal, "#.##"), text_color = color.white, text_size = size.small)
+    table.cell(hudTable, 0, 2, "Win Rate",       text_color = color.silver, text_size = size.small)
+    table.cell(hudTable, 1, 2, na(winPct) ? "n/a" : str.tostring(winPct, "#.#") + "%", text_color = color.white, text_size = size.small)
+    table.cell(hudTable, 0, 3, "Closed Trades",  text_color = color.silver, text_size = size.small)
+    table.cell(hudTable, 1, 3, str.tostring(strategy.closedtrades), text_color = color.white, text_size = size.small)
+    table.cell(hudTable, 0, 4, "Net Profit",     text_color = color.silver, text_size = size.small)
+    table.cell(hudTable, 1, 4, str.tostring(strategy.netprofit, format.mintick), text_color = strategy.netprofit >= 0 ? #00e676 : #ff4d6d, text_size = size.small)
+
+// Alerts (Dynamic JSON via barstate.isconfirmed — select "Any alert() function call" in TradingView)
+f_buildPayload(string side, float entryPrice, float stopPrice, float atrV, float adxV) =>
+    string signalId = syminfo.ticker + "_" + timeframe.period + "_" + str.tostring(time) + "_" + side
+    '{' +
+      '"secret":"'      + webhookSecInput + '",' +
+      '"signal_id":"'   + signalId + '",' +
+      '"strategy":"'    + strategyIdInput + '",' +
+      '"symbol":"'      + syminfo.ticker + '",' +
+      '"exchange":"'    + syminfo.prefix + '",' +
+      '"timeframe":"'   + timeframe.period + '",' +
+      '"side":"'        + side + '",' +
+      '"price":'        + str.tostring(entryPrice) + ',' +
+      '"stop_loss":'    + str.tostring(stopPrice) + ',' +
+      '"atr":'          + str.tostring(atrV) + ',' +
+      '"adx":'          + str.tostring(adxV) + ',' +
+      '"bar_time_ms":'  + str.tostring(time) +
+    '}'
+
+if barstate.isconfirmed
+    if longEntry
+        float slLong = close - trailDist
+        alert(f_buildPayload("LONG", close, slLong, atrVal, nz(adxVal, 0.0)), alert.freq_once_per_bar_close)
+    else if shortEntry
+        float slShort = close + trailDist
+        alert(f_buildPayload("SHORT", close, slShort, atrVal, nz(adxVal, 0.0)), alert.freq_once_per_bar_close)
